@@ -1,163 +1,177 @@
 # URL Shortener
 
-A Spring Boot backend application that converts long URLs into short, unique URLs and redirects users to the original URL using the generated short code.
+A Spring Boot backend that converts long URLs into short codes and redirects users to the original URL. It uses PostgreSQL for storage and Spring `JdbcTemplate` for data access, and includes URL expiration with scheduled cleanup, IP-based rate limiting, request validation, centralized error handling, and automated tests.
 
-The application uses PostgreSQL for persistent storage and JdbcTemplate for database access. It also includes URL expiration, scheduled cleanup, IP-based rate limiting, validation, exception handling, database indexing, Swagger/OpenAPI, and automated testing.
+**Stack:** Java 21 · Spring Boot 4.1.1 · PostgreSQL · JdbcTemplate · Bucket4j · Swagger/OpenAPI · JUnit 5, Mockito, AssertJ, MockMvc
 
 ## Features
 
-- Generate 10-character Base62 short codes
-- Short-code collision detection
-- URL expiration based on configurable validity
-- Redirect users using short codes
-- Track redirect counts
-- Scheduled cleanup of expired URLs
-- IP-based rate limiting using Bucket4j (10 requests per minute per IP)
-- Request validation using Bean Validation
-- Centralized exception handling
-- PostgreSQL indexing on `expires_at`
-- Swagger/OpenAPI support
-- Automated unit, web-layer, and repository integration tests
-
-## Tech Stack
-
-- **Java:** 21
-- **Framework:** Spring Boot 4.1.1
-- **Database:** PostgreSQL 18.6
-- **Database Access:** Spring JdbcTemplate
-- **Rate Limiting:** Bucket4j 8.20.0
-- **API Documentation:** Swagger/OpenAPI
-- **Testing:** JUnit 5, Mockito, AssertJ, MockMvc
-- **Build Tool:** Maven
+- 10-character Base62 short codes with collision detection; a database unique constraint is the final safeguard
+- Redirects with HTTP 302, with a per-URL redirect counter
+- Configurable URL validity in days; expiry is enforced at request time, so an expired link never works even before cleanup runs
+- Scheduled cleanup of expired URLs (every 10 minutes)
+- IP-based rate limiting on URL creation: 10 requests per minute per IP, HTTP 429 when exceeded
+- Bean Validation with a custom `@ValidUrl` constraint (http/https scheme and host required)
+- Centralized exception handling with meaningful status codes
+- PostgreSQL index on `expires_at`
+- Swagger UI for exploring and testing the API
+- Unit, web-layer and repository integration tests
 
 ## Architecture
 
-The application follows a layered architecture:
-
-```text
-Client
-  │
-  ▼
-Controller
-  │
-  ▼
-Service
-  │
-  ▼
-Repository
-  │
-  ▼
-PostgreSQL
+```
+Client ─► [RateLimitInterceptor] ─► Controller ─► Service ─► Repository ─► PostgreSQL
+                (POST only)              │                        ▲
+                                  GlobalExceptionHandler          │
+                                                          Scheduler (expired-URL cleanup)
 ```
 
+| Layer | Responsibility |
+|---|---|
+| Controller | Exposes the REST endpoints and maps HTTP requests to service calls |
+| Service | Short-code generation, collision handling, redirect and expiry logic |
+| Repository | PostgreSQL access through `JdbcTemplate` |
+| Model / DTO | Persisted URL data and request/response objects |
+| Validation | Custom `@ValidUrl` constraint for incoming URLs |
+| Rate limiting | Interceptor applying a per-IP Bucket4j limit to the creation endpoint |
+| Exception handling | Maps application and validation failures to HTTP responses |
+| Scheduler | Periodically deletes expired URLs |
 
-## Supporting Components
-
-- **Validation:** Validates incoming URLs before processing.
-- **Rate Limiter:** Applies IP-based rate limiting to the URL-generation endpoint.
-- **Exception Handler:** Centralizes application and validation error handling.
-- **Scheduler:** Periodically removes expired URLs from the database.
-
-
-## API Endpoints
+## API
 
 | Method | Endpoint | Description |
-|--------|----------|-------------|
-| POST | `/url/generateShortCode` | Generate a shortened URL |
-| GET | `/url/{shortCode}` | Redirect to the original URL |
+|---|---|---|
+| `POST` | `/url/generateShortCode` | Create a short URL |
+| `GET` | `/url/{shortCode}` | Redirect to the original URL |
 
-## Generate Short URL
+### Create a short URL
 
-### Example Request
+```http
+POST /url/generateShortCode
+Content-Type: application/json
 
-```json
 {
   "originalUrl": "https://www.google.com",
   "days": 1
 }
 ```
 
-### Example Response
+Response `200 OK`:
 
 ```json
 {
   "short_code": "aB31xY9kP2",
   "original_url": "https://www.google.com",
-  "expiresAt": "2026-10-07T10:00:00Z",
+  "expiresAt": "2026-10-13T10:00:00Z",
   "status": "SUCCESS"
 }
-````
+```
 
-## Database Design
+### Redirect
 
-The application uses PostgreSQL with a `urls` table.
+```http
+GET /url/aB31xY9kP2
+```
 
-| Column | Description |
-|--------|-------------|
-| `id` | Primary identifier |
-| `original_url` | Original long URL |
-| `short_code` | Unique generated short code |
-| `created_date` | URL creation timestamp |
-| `expires_at` | URL expiration timestamp |
-| `redirect_count` | Number of redirects |
+Returns `302 Found` with the original URL in the `Location` header.
 
-A unique constraint is applied to `short_code`, and an index is created on `expires_at` to support expiration-related operations.
+### Status codes
 
+| Status | When |
+|---|---|
+| `200 OK` | Short URL created |
+| `302 Found` | Redirect to the original URL |
+| `400 Bad Request` | Missing or invalid URL, or `days` below 1 |
+| `404 Not Found` | Short code does not exist |
+| `410 Gone` | Short code exists but has expired |
+| `429 Too Many Requests` | Rate limit exceeded on URL creation |
+| `500 Internal Server Error` | Unexpected error (details are logged, not returned) |
 
-## Automated Testing
+## Design notes
 
-Automated tests cover the core application layers:
+**Short codes.** Each code is 10 random characters from `0-9a-zA-Z`, giving 62¹⁰ ≈ 8.4 × 10¹⁷ possible values, so collisions are rare. They are still handled in two layers: the service checks whether a generated code already exists and regenerates if so, and the `UNIQUE` constraint on `short_code` catches the race where two requests generate the same code at the same moment (the service then retries with a new code).
 
-| Layer | Testing Approach |
-|-------|------------------|
-| Validation | JUnit 5 unit tests |
-| Service | JUnit 5 + Mockito + AssertJ |
-| Controller | `@WebMvcTest` + MockMvc |
-| Repository | `@SpringBootTest` + PostgreSQL integration tests |
+**Expiry and cleanup.** Expiry is checked on every redirect, which guarantees correctness. The scheduled job only reclaims space by running:
 
-Repository tests cover URL persistence, short-code lookup, redirect-count updates, and expired URL cleanup.
+```sql
+DELETE FROM urls WHERE expires_at <= CURRENT_TIMESTAMP;
+```
 
+**Rate limiting.** A Bucket4j token bucket per client IP (capacity 10, refilled at 10 tokens per minute) guards the creation endpoint through a Spring MVC interceptor. Redirects are not rate limited.
 
-## Getting Started
+## Database
+
+Create this table once, before starting the app.
+
+```sql
+CREATE TABLE IF NOT EXISTS urls (
+    id             BIGSERIAL PRIMARY KEY,
+    original_url   TEXT                     NOT NULL,
+    short_code     VARCHAR(20)              NOT NULL UNIQUE,
+    created_at     TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    expires_at     TIMESTAMP WITH TIME ZONE NOT NULL,
+    redirect_count INTEGER                  NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_urls_expires_at ON urls (expires_at);
+```
+
+The index on `expires_at` supports the expired-URL cleanup query. To check that the planner uses it on your own data, run `EXPLAIN ANALYZE` on the `DELETE` above.
+
+## Getting started
 
 ### Prerequisites
 
 - Java 21
-- PostgreSQL
-- Maven Wrapper
+- PostgreSQL (running locally on port 5432)
 
-### Database Setup
+### Run
 
-Create a PostgreSQL database:
+1. Create the database:
 
-```sql
-CREATE DATABASE url_shortener;
+   ```sql
+   CREATE DATABASE url_shortener;
+   ```
+
+2. Set your PostgreSQL password. The app reads it from `DB_PASSWORD` and never from source control:
+
+   ```bash
+   export DB_PASSWORD=your_password        # macOS / Linux
+   $env:DB_PASSWORD = "your_password"      # Windows PowerShell
+   ```
+
+3. Start the application (the `urls` table and index are created on first start):
+
+   ```bash
+   ./mvnw spring-boot:run          # macOS / Linux
+   .\mvnw.cmd spring-boot:run      # Windows
+   ```
+
+If your database is not `postgres@localhost:5432/url_shortener`, change the datasource URL and username in `src/main/resources/application.properties`.
+
+### API documentation
+
+With the app running, open Swagger UI at <http://localhost:8080/swagger-ui/index.html>.
+
+## Testing
+
+```bash
+./mvnw test                                  # all tests
+./mvnw -Dtest=UrlRepositoryTest test         # repository tests only
 ```
-```properties
-spring.datasource.url=jdbc:postgresql://localhost:5432/url_shortener
-spring.datasource.username=postgres
-spring.datasource.password=${DB_PASSWORD}
-```
 
+| Layer | Approach | Covers |
+|---|---|---|
+| Validation | JUnit 5 | Valid and invalid URL inputs |
+| Service | JUnit 5 + Mockito + AssertJ | Code generation, redirects, expiry, collision retry |
+| Controller | `@WebMvcTest` + MockMvc + Mockito | Status codes, validation, redirects, exceptions, rate limiting |
+| Repository | `@SpringBootTest` + real PostgreSQL | Save, lookup, redirect-count update, expired-URL deletion |
 
-```Set the `DB_PASSWORD` environment variable with your PostgreSQL password.```
+Repository tests run against your local PostgreSQL (the same `url_shortener` database and `DB_PASSWORD`) and roll back after each test, so they leave no data behind. Testcontainers is not used yet.
 
-### Run The Application
-```powershell
-.\mvnw.cmd spring-boot:run
-```
+## Limitations and future work
 
-
-### Run The Tests
-```powershell
-.\mvnw.cmd test
-```
-
-
-## API Documentation
-
-The application provides Swagger/OpenAPI documentation for exploring and testing the REST APIs.
-
-Swagger UI is available at:
-
-`http://localhost:8080/swagger-ui/index.html`
+- **Rate limiting is in-memory and per instance.** Limits are not shared across multiple application instances, and the per-IP bucket map is never evicted. A distributed limiter (for example Redis-backed Bucket4j) would be needed for a multi-instance deployment.
+- **Redirect counting writes to the database on every redirect**, which would become a hot spot under heavy traffic. Batching or an in-memory counter flushed periodically would reduce that load.
+- **Repository tests depend on a local PostgreSQL.** Testcontainers or a dedicated test database would make them self-contained.
+- **No deployment or monitoring setup yet**, such as Docker, CI, or metrics.
