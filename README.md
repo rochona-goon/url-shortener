@@ -155,6 +155,21 @@ The index on `expires_at` supports the expired-URL cleanup query.
 
 If your database is not `postgres@localhost:5432/url_shortener`, change the datasource URL and username in `src/main/resources/application.properties`.
 
+
+### Run with Docker
+
+Requires Docker Desktop. Java and PostgreSQL don't need to be installed.
+
+```bash
+export DB_PASSWORD=your_password        # macOS / Linux
+$env:DB_PASSWORD = "your_password"      # Windows PowerShell
+
+docker compose up --build
+```
+
+Compose starts the app and its own PostgreSQL database. Stop it with
+`docker compose down`. Adding `-v` also deletes the database data.
+
 ### API documentation
 
 With the app running, open Swagger UI at <http://localhost:8080/swagger-ui/index.html>.
@@ -180,4 +195,4 @@ Repository tests run against your local PostgreSQL (the same `url_shortener` dat
 - **Rate limiting is in-memory and per instance.** Limits are not shared across multiple application instances, and the per-IP bucket map is never evicted. A distributed limiter (for example Redis-backed Bucket4j) would be needed for a multi-instance deployment.
 - **Redirect counting writes to the database on every redirect**, which would become a hot spot under heavy traffic. Batching or an in-memory counter flushed periodically would reduce that load.
 - **Repository tests depend on a local PostgreSQL.** Testcontainers or a dedicated test database would make them self-contained.
-- **No deployment or monitoring setup yet**, such as Docker, CI, or metrics.
+- **Not deployed yet, and no CI or monitoring.**
