@@ -101,22 +101,28 @@ DELETE FROM urls WHERE expires_at <= CURRENT_TIMESTAMP;
 
 ## Database
 
-Create this table once, before starting the app.
+Create an empty PostgreSQL database:
 
 ```sql
-CREATE TABLE IF NOT EXISTS urls (
-    id             BIGSERIAL PRIMARY KEY,
-    original_url   TEXT                     NOT NULL,
-    short_code     VARCHAR(20)              NOT NULL UNIQUE,
-    created_at     TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    expires_at     TIMESTAMP WITH TIME ZONE NOT NULL,
-    redirect_count INTEGER                  NOT NULL DEFAULT 0
-);
-
-CREATE INDEX IF NOT EXISTS idx_urls_expires_at ON urls (expires_at);
+CREATE DATABASE url_shortener;
 ```
 
-The index on `expires_at` supports the expired-URL cleanup query. To check that the planner uses it on your own data, run `EXPLAIN ANALYZE` on the `DELETE` above.
+On startup, the app runs `src/main/resources/schema.sql`, which creates the
+`urls` table and the index on `expires_at` if they don't already exist.
+
+The script does not update existing tables. Schema changes need an explicit
+migration, such as an `ALTER TABLE` statement.
+
+### Configuration
+
+| Variable      | Required | Default                                          |
+|---------------|----------|--------------------------------------------------|
+| `DB_PASSWORD` | Yes      | none                                             |
+| `DB_URL`      | No       | `jdbc:postgresql://localhost:5432/url_shortener` |
+| `DB_USERNAME` | No       | `postgres`                                       |
+| `PORT`        | No       | `8080`                                           |
+
+The index on `expires_at` supports the expired-URL cleanup query.
 
 ## Getting started
 
